@@ -1,4 +1,5 @@
-//! Unified 32-tool contract (all 31 upstream camofox-browser tools + `camofox_set_mode`).
+//! Unified 35-tool contract (all 31 upstream camofox-browser tools + `camofox_set_mode`,
+//! `camofox_shutdown`, `camofox_prewarm`, and `camofox_diagnostics`).
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -8,13 +9,14 @@ use crate::engine::BrowserEngine;
 
 pub fn tool_definitions() -> Vec<Value> {
     vec![
-        tool("camofox_create_tab", "Open a new browser tab at a URL or @macro (supports headless or headed mode)", json!({
+        tool("camofox_create_tab", "Open a new browser tab inside the current window (or set newWindow=true). Supports headless or headed mode.", json!({
             "type": "object",
             "properties": {
                 "url": { "type": "string" },
                 "userId": { "type": "string" },
                 "sessionKey": { "type": "string" },
-                "headless": { "type": "boolean" }
+                "headless": { "type": "boolean" },
+                "newWindow": { "type": "boolean", "description": "Set true to force a separate top-level window instead of a tab" }
             },
             "required": ["url"]
         })),
@@ -26,7 +28,32 @@ pub fn tool_definitions() -> Vec<Value> {
             },
             "required": ["mode"]
         })),
-        tool("camofox_snapshot", "Get compact accessibility snapshot with stable eN element refs", tab_schema(&[])),
+        tool("camofox_shutdown", "Cleanly shut down the running Camoufox browser process tree and clear stale locks", json!({
+            "type": "object",
+            "properties": {}
+        })),
+        tool("camofox_prewarm", "Pre-launch Camoufox in headless or headed mode to eliminate cold first-tab latency", json!({
+            "type": "object",
+            "properties": {
+                "userId": { "type": "string" },
+                "headless": { "type": "boolean" }
+            }
+        })),
+        tool("camofox_diagnostics", "Auto log debugger: return structured diagnostics, recent error logs, stale lock checks, and auto-diagnosis hints", json!({
+            "type": "object",
+            "properties": {
+                "tail": { "type": "integer", "description": "Number of recent log events to include (default 50)" }
+            }
+        })),
+        tool("camofox_snapshot", "Get compact accessibility snapshot with stable eN element refs (supports maxChars & lang)", json!({
+            "type": "object",
+            "properties": {
+                "tabId": { "type": "string" },
+                "maxChars": { "type": "integer" },
+                "lang": { "type": "string" }
+            },
+            "required": ["tabId"]
+        })),
         tool("camofox_actionables", "List clickable and fillable elements with eN refs", tab_schema(&[])),
         tool("camofox_ax", "Get raw accessibility snapshot of a tab", tab_schema(&[])),
         tool("camofox_click", "Click an element by eN ref or CSS selector", json!({
@@ -101,7 +128,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "required": ["tabId", "files"]
         })),
         tool("camofox_export_storage_state", "Export cookies and storage state for a session", tab_schema(&[])),
-        tool("camofox_import_cookies", "Import cookies JSON array into a session", json!({
+        tool("camofox_import_cookies", "Import cookies JSON array into a session (normalizes expires & verifies jar)", json!({
             "type": "object",
             "properties": { "tabId": { "type": "string" }, "userId": { "type": "string" }, "cookies": { "type": "array" } },
             "required": ["tabId", "cookies"]
@@ -135,6 +162,23 @@ pub async fn dispatch_tool(
     args: &Value,
     default_user_id: &str,
 ) -> Result<Value> {
+    let res = dispatch_tool_inner(engine, name, args, default_user_id).await;
+    if let Err(ref e) = res {
+        engine.diagnostics.error(
+            "tool",
+            &format!("Tool `{name}` failed: {e}"),
+            json!({ "tool": name, "args": args }),
+        );
+    }
+    res
+}
+
+async fn dispatch_tool_inner(
+    engine: &BrowserEngine,
+    name: &str,
+    args: &Value,
+    default_user_id: &str,
+) -> Result<Value> {
     let user_id = args.get("userId").and_then(Value::as_str).unwrap_or(default_user_id);
     let session_key = args.get("sessionKey").and_then(Value::as_str).unwrap_or("default");
     let req_tab = || -> Result<&str> {
@@ -149,7 +193,10 @@ pub async fn dispatch_tool(
             let mode = args.get("headless").and_then(Value::as_bool).map(|h| {
                 if h { BrowserMode::Headless } else { BrowserMode::Headed }
             });
-            let info = engine.create_tab(user_id, session_key, url, mode, false).await?;
+            let new_window = args.get("newWindow").and_then(Value::as_bool).unwrap_or(false);
+            let info = engine
+                .create_tab(user_id, session_key, url, mode, false, new_window)
+                .await?;
             Ok(serde_json::to_value(info)?)
         }
         "camofox_set_mode" => {
@@ -161,7 +208,25 @@ pub async fn dispatch_tool(
             };
             engine.set_mode(user_id, mode).await
         }
-        "camofox_snapshot" | "camofox_actionables" | "camofox_ax" | "camofox_extract" => engine.snapshot(req_tab()?).await,
+        "camofox_shutdown" => {
+            engine.shutdown().await;
+            Ok(json!({ "ok": true, "message": "Camoufox browser shut down cleanly" }))
+        }
+        "camofox_prewarm" => {
+            let mode = args.get("headless").and_then(Value::as_bool).map(|h| {
+                if h { BrowserMode::Headless } else { BrowserMode::Headed }
+            });
+            engine.prewarm(user_id, mode).await
+        }
+        "camofox_diagnostics" => {
+            let tail = args.get("tail").and_then(Value::as_u64).unwrap_or(50) as usize;
+            Ok(engine.diagnostics_report(tail).await)
+        }
+        "camofox_snapshot" | "camofox_actionables" | "camofox_ax" | "camofox_extract" => {
+            let max_chars = args.get("maxChars").and_then(Value::as_u64).unwrap_or(12_000) as usize;
+            let lang = args.get("lang").and_then(Value::as_str);
+            engine.snapshot_with_options(req_tab()?, max_chars, lang).await
+        }
         "camofox_click" => engine.click(req_tab()?, args.get("ref").and_then(Value::as_str), args.get("selector").and_then(Value::as_str)).await,
         "camofox_type" => {
             let text = args.get("text").and_then(Value::as_str).ok_or_else(|| anyhow!("missing required parameter: text"))?;

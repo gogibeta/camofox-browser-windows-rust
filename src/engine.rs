@@ -1,9 +1,9 @@
-//! Camoufox + camoufox-juggler Windows-native browser controller.
+//! Camoufox + camoufox-juggler Windows-native browser controller (v0.2.0).
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
@@ -14,14 +14,18 @@ use camoufox_juggler::{launch_with_juggler, JugglerBrowser, JugglerPage, Modifie
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
+use url::Url;
 use uuid::Uuid;
 
 use crate::config::{AppConfig, BrowserMode};
+use crate::diagnostics::DiagnosticsLogger;
 use crate::fast_lane::FastLaneClient;
 use crate::macros::{is_fast_lane_macro, resolve_url_or_macro};
 use crate::plugins::PluginBus;
 use crate::storage::PersistenceStore;
 use crate::win32::{measure_process_tree_rss, BrowserJobObject, ProcessTreeMemory};
+
+const MAX_FIREFOX_COOKIE_DAYS: u64 = 399;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TabInfo {
@@ -62,6 +66,7 @@ pub struct BrowserEngine {
     pub store: PersistenceStore,
     pub plugins: PluginBus,
     pub fast_lane: FastLaneClient,
+    pub diagnostics: DiagnosticsLogger,
     state: Arc<Mutex<RuntimeState>>,
 }
 
@@ -72,16 +77,29 @@ impl BrowserEngine {
         std::fs::create_dir_all(config.uploads_dir())?;
         std::fs::create_dir_all(config.screenshots_dir())?;
 
+        let diagnostics = DiagnosticsLogger::new(&config.data_dir);
         let store = PersistenceStore::open(&config.db_path())?;
         let plugins = PluginBus::new(config.plugins.clone());
         let fast_lane = FastLaneClient::new()?;
         let default_mode = config.default_mode;
+
+        diagnostics.info(
+            "startup",
+            "BrowserEngine initialized",
+            json!({
+                "mode": default_mode,
+                "configLoadedFrom": config.loaded_from.as_ref().map(|p| p.display().to_string()),
+                "rssCapMb": config.browser_rss_restart_threshold_mb,
+                "idleShutdownSecs": config.idle_shutdown_secs
+            }),
+        );
 
         let engine = Self {
             config: Arc::new(config),
             store,
             plugins,
             fast_lane,
+            diagnostics,
             state: Arc::new(Mutex::new(RuntimeState {
                 browser: None,
                 job: BrowserJobObject::new(),
@@ -114,6 +132,11 @@ impl BrowserEngine {
                     && guard.last_activity.elapsed() >= Duration::from_secs(idle_limit)
                 {
                     tracing::info!("idle timeout reached ({idle_limit}s); shutting down Camoufox");
+                    engine.diagnostics.info(
+                        "lifecycle",
+                        "Idle timeout reached; shutting down Camoufox",
+                        json!({ "idleSecs": idle_limit }),
+                    );
                     if let Some(mut b) = guard.browser.take() {
                         let _ = b.close().await;
                     }
@@ -133,6 +156,11 @@ impl BrowserEngine {
                                     rss_mb = mem.total_rss_mb,
                                     cap_mb = rss_cap,
                                     "Camoufox tree RSS exceeded cap; restarting browser"
+                                );
+                                engine.diagnostics.warn(
+                                    "memory",
+                                    "Camoufox tree RSS exceeded cap; terminating & restarting",
+                                    json!({ "rssMb": mem.total_rss_mb, "capMb": rss_cap }),
                                 );
                                 guard.tabs.clear();
                                 if let Some(mut b) = guard.browser.take() {
@@ -175,8 +203,46 @@ impl BrowserEngine {
         }
     }
 
+    pub fn profile_dir_for(&self, user_id: &str) -> PathBuf {
+        let safe_user: String = user_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.config.profiles_dir().join(safe_user)
+    }
+
+    /// B4 fix: remove stale `parent.lock` if no browser owned by this engine is running.
+    fn clear_stale_profile_lock(&self, profile_dir: &Path) {
+        let lock = profile_dir.join("parent.lock");
+        if lock.exists() {
+            match std::fs::remove_file(&lock) {
+                Ok(()) => {
+                    self.diagnostics.warn(
+                        "profile",
+                        "Removed stale parent.lock before launch",
+                        json!({ "lock": lock.display().to_string() }),
+                    );
+                }
+                Err(e) => {
+                    self.diagnostics.warn(
+                        "profile",
+                        "Could not remove parent.lock (likely held by an active Camoufox process)",
+                        json!({ "lock": lock.display().to_string(), "error": e.to_string() }),
+                    );
+                }
+            }
+        }
+    }
+
     pub fn build_launch_options(&self, mode: BrowserMode, user_id: &str) -> LaunchOptions {
         let mut prefs: BTreeMap<String, Value> = BTreeMap::new();
+        // Lean Gecko RAM prefs
         prefs.insert(
             "dom.ipc.processCount".to_string(),
             json!(self.config.max_content_processes),
@@ -189,6 +255,11 @@ impl BrowserEngine {
         prefs.insert("network.http.speculative-parallel-limit".to_string(), json!(0));
         prefs.insert("toolkit.telemetry.enabled".to_string(), json!(false));
 
+        // B3 fix: force window.open() to open real tabs inside the same window
+        prefs.insert("browser.link.open_newwindow".to_string(), json!(3));
+        prefs.insert("browser.link.open_newwindow.restriction".to_string(), json!(0));
+        prefs.insert("dom.disable_open_during_load".to_string(), json!(false));
+
         let proxy = self.config.proxy_url.as_ref().map(|server| ProxyConfig {
             server: server.clone(),
             username: self.config.proxy_username.clone(),
@@ -196,11 +267,7 @@ impl BrowserEngine {
             bypass: None,
         });
 
-        let safe_user: String = user_id
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-            .collect();
-        let profile_dir = self.config.profiles_dir().join(safe_user);
+        let profile_dir = self.profile_dir_for(user_id);
 
         LaunchOptions {
             os: vec![SupportedOs::Windows],
@@ -244,17 +311,50 @@ impl BrowserEngine {
         if let Some(mut old) = guard.browser.take() {
             guard.tabs.clear();
             let _ = old.close().await;
+            if let Some(job) = guard.job.as_ref() {
+                job.terminate_all();
+            }
+            guard.job = BrowserJobObject::new();
         }
 
+        let profile_dir = self.profile_dir_for(user_id);
+        self.clear_stale_profile_lock(&profile_dir);
+
         let opts = self.build_launch_options(target_mode, user_id);
-        let browser = launch_with_juggler(&opts)
-            .await
-            .map_err(|e| anyhow!("failed to launch Camoufox via Juggler: {e}"))?;
+        self.diagnostics.info(
+            "launch",
+            "Launching Camoufox via native Windows Juggler pipe",
+            json!({ "mode": target_mode, "userId": user_id, "profileDir": profile_dir }),
+        );
+
+        let browser = match launch_with_juggler(&opts).await {
+            Ok(b) => b,
+            Err(e) => {
+                // B4 fix: clean up any stray process tree and lock on failure
+                if let Some(job) = guard.job.as_ref() {
+                    job.terminate_all();
+                }
+                guard.job = BrowserJobObject::new();
+                self.clear_stale_profile_lock(&profile_dir);
+                let msg = format!("failed to launch Camoufox via Juggler: {e}");
+                self.diagnostics.error(
+                    "launch",
+                    &msg,
+                    json!({ "mode": target_mode, "userId": user_id }),
+                );
+                return Err(anyhow!(msg));
+            }
+        };
 
         if let Some(pid) = browser.id() {
             if let Some(job) = guard.job.as_ref() {
                 job.attach_pid(pid);
             }
+            self.diagnostics.info(
+                "launch",
+                "Camoufox launched and attached to Win32 Job Object",
+                json!({ "pid": pid, "mode": target_mode }),
+            );
         }
 
         guard.active_mode = target_mode;
@@ -268,6 +368,13 @@ impl BrowserEngine {
             )
             .await;
         Ok(())
+    }
+
+    /// B8: Prewarm browser in headless or headed mode before first agent request.
+    pub async fn prewarm(&self, user_id: &str, mode: Option<BrowserMode>) -> Result<Value> {
+        self.ensure_browser(mode, user_id).await?;
+        let st = self.status().await;
+        Ok(json!({ "ok": true, "status": st }))
     }
 
     pub async fn set_mode(&self, user_id: &str, mode: BrowserMode) -> Result<Value> {
@@ -302,6 +409,10 @@ impl BrowserEngine {
                 guard.tabs.clear();
                 let _ = b.close().await;
             }
+            if let Some(job) = guard.job.as_ref() {
+                job.terminate_all();
+            }
+            guard.job = BrowserJobObject::new();
             guard.active_mode = mode;
         }
 
@@ -310,7 +421,7 @@ impl BrowserEngine {
             self.ensure_browser(Some(mode), user_id).await?;
             for (_, url) in active_urls {
                 if let Ok(tab) = self
-                    .create_tab(user_id, "default", &url, Some(mode), false)
+                    .create_tab(user_id, "default", &url, Some(mode), false, false)
                     .await
                 {
                     if !checkpoint_cookies.is_empty() {
@@ -322,6 +433,12 @@ impl BrowserEngine {
                 }
             }
         }
+
+        self.diagnostics.info(
+            "mode",
+            "Switched browser display mode",
+            json!({ "userId": user_id, "mode": mode, "restoredTabs": restored_tabs.len() }),
+        );
 
         Ok(json!({
             "ok": true,
@@ -337,6 +454,68 @@ impl BrowserEngine {
         Ok(serde_json::to_value(outcome)?)
     }
 
+    async fn open_page_with_recovery(
+        &self,
+        user_id: &str,
+        mode: Option<BrowserMode>,
+        new_window: bool,
+    ) -> Result<Arc<JugglerPage>> {
+        self.ensure_browser(mode, user_id).await?;
+
+        let attempt = self.open_page_once(new_window).await;
+        match attempt {
+            Ok(page) => Ok(page),
+            Err(first_err) => {
+                // B8 fix: auto-recover when external kill left a dead Juggler pipe handle
+                self.diagnostics.warn(
+                    "recovery",
+                    "Browser handle dead; auto-relaunching Camoufox",
+                    json!({ "error": first_err.to_string() }),
+                );
+                {
+                    let mut guard = self.state.lock().await;
+                    guard.tabs.clear();
+                    if let Some(mut b) = guard.browser.take() {
+                        let _ = b.close().await;
+                    }
+                    if let Some(job) = guard.job.as_ref() {
+                        job.terminate_all();
+                    }
+                    guard.job = BrowserJobObject::new();
+                }
+                self.ensure_browser(mode, user_id).await?;
+                self.open_page_once(new_window).await
+            }
+        }
+    }
+
+    async fn open_page_once(&self, new_window: bool) -> Result<Arc<JugglerPage>> {
+        let mut guard = self.state.lock().await;
+        guard.last_activity = Instant::now();
+        let existing_page = if !new_window {
+            guard.tabs.values().next().map(|t| t.page.clone())
+        } else {
+            None
+        };
+        let browser = guard
+            .browser
+            .as_ref()
+            .ok_or_else(|| anyhow!("browser not initialized"))?;
+
+        // B3 fix: reuse the existing window as a real tab unless newWindow=true
+        if let Some(primary) = existing_page {
+            browser
+                .new_tab_in_window(&primary)
+                .await
+                .map_err(|e| anyhow!("failed to open new tab in window: {e}"))
+        } else {
+            browser
+                .new_page()
+                .await
+                .map_err(|e| anyhow!("failed to open new page: {e}"))
+        }
+    }
+
     pub async fn create_tab(
         &self,
         user_id: &str,
@@ -344,30 +523,19 @@ impl BrowserEngine {
         url_or_macro: &str,
         mode: Option<BrowserMode>,
         allow_fast_lane: bool,
+        new_window: bool,
     ) -> Result<TabInfo> {
         let resolved = resolve_url_or_macro(url_or_macro, None);
         let _ = (allow_fast_lane, is_fast_lane_macro(url_or_macro));
 
-        self.ensure_browser(mode, user_id).await?;
-
-        let page = {
-            let mut guard = self.state.lock().await;
-            guard.last_activity = Instant::now();
-            let browser = guard
-                .browser
-                .as_ref()
-                .ok_or_else(|| anyhow!("browser not initialized"))?;
-            browser
-                .new_page()
-                .await
-                .map_err(|e| anyhow!("failed to open new tab: {e}"))?
-        };
+        let page = self.open_page_with_recovery(user_id, mode, new_window).await?;
 
         if self.config.plugins.persistence {
             if let Ok(Some(rec)) = self.store.load_session(user_id) {
-                if let Ok(cookies) = serde_json::from_str::<Vec<Value>>(&rec.cookies_json) {
-                    if !cookies.is_empty() {
-                        let _ = page.set_cookies(&cookies).await;
+                if let Ok(raw_cookies) = serde_json::from_str::<Vec<Value>>(&rec.cookies_json) {
+                    let normalized = normalize_cookies_for_firefox(&raw_cookies);
+                    if !normalized.is_empty() {
+                        let _ = page.set_cookies(&normalized).await;
                     }
                 }
             }
@@ -400,7 +568,7 @@ impl BrowserEngine {
         self.plugins
             .emit(
                 "tab:created",
-                json!({ "userId": user_id, "tabId": tab_id, "url": final_url }),
+                json!({ "userId": user_id, "tabId": tab_id, "url": final_url, "newWindow": new_window }),
             )
             .await;
 
@@ -483,30 +651,54 @@ impl BrowserEngine {
     }
 
     pub async fn snapshot(&self, tab_id: &str) -> Result<Value> {
+        self.snapshot_with_options(tab_id, 12_000, None).await
+    }
+
+    /// B10 fix: supports `maxChars` and optional `lang` filter to keep agent token usage lean.
+    pub async fn snapshot_with_options(
+        &self,
+        tab_id: &str,
+        max_chars: usize,
+        lang: Option<&str>,
+    ) -> Result<Value> {
         let page = self.get_page(tab_id).await?;
-        let script = r#"(() => {
+        let lang_json = serde_json::to_string(&lang.unwrap_or(""))?;
+        let script = format!(
+            r#"(() => {{
+            const wantLang = {lang_json}.toLowerCase();
             const interactive = 'a,button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="tab"],[contenteditable="true"]';
             let idx = 1;
             const refs = [];
-            for (const el of document.querySelectorAll(interactive)) {
+            for (const el of document.querySelectorAll(interactive)) {{
                 const rect = el.getBoundingClientRect();
                 if (rect.width === 0 && rect.height === 0) continue;
                 const ref = 'e' + (idx++);
                 el.setAttribute('data-camofox-ref', ref);
                 const label = (el.getAttribute('aria-label') || el.innerText || el.value || el.placeholder || el.title || '').trim().slice(0, 120);
-                refs.push({
+                refs.push({{
                     ref,
                     tag: el.tagName.toLowerCase(),
                     role: el.getAttribute('role') || el.tagName.toLowerCase(),
                     label,
                     href: el.href || null
-                });
-            }
-            const text = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim().slice(0, 12000);
-            return { title: document.title, url: location.href, refCount: refs.length, refs, text };
-        })()"#;
+                }});
+            }}
+            let rawText = '';
+            if (wantLang) {{
+                const matching = Array.from(document.querySelectorAll('[lang]'))
+                    .filter(el => (el.getAttribute('lang') || '').toLowerCase().startsWith(wantLang))
+                    .map(el => el.innerText || '')
+                    .join(' ');
+                rawText = matching.trim() || (document.body ? document.body.innerText : '');
+            }} else {{
+                rawText = document.body ? document.body.innerText : '';
+            }}
+            const text = rawText.replace(/\s+/g, ' ').trim().slice(0, {max_chars});
+            return {{ title: document.title, url: location.href, refCount: refs.length, refs, text }};
+        }})()"#
+        );
         let val = page
-            .evaluate(script)
+            .evaluate(&script)
             .await
             .map_err(|e| anyhow!("snapshot failed: {e}"))?;
         self.plugins
@@ -615,7 +807,9 @@ impl BrowserEngine {
     pub async fn drag(&self, tab_id: &str, from_x: f64, from_y: f64, to_x: f64, to_y: f64) -> Result<Value> {
         let page = self.get_page(tab_id).await?;
         page.mouse_move(from_x, from_y).await.map_err(|e| anyhow!("{e}"))?;
-        page.mouse_down(from_x, from_y, MouseButton::Left, Modifiers(0), 1).await.map_err(|e| anyhow!("{e}"))?;
+        page.mouse_down(from_x, from_y, MouseButton::Left, Modifiers(0), 1)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
         let steps = 8;
         for i in 1..=steps {
             let t = i as f64 / steps as f64;
@@ -623,7 +817,9 @@ impl BrowserEngine {
             let cy = from_y + (to_y - from_y) * t;
             page.mouse_move(cx, cy).await.map_err(|e| anyhow!("{e}"))?;
         }
-        page.mouse_up(to_x, to_y, MouseButton::Left, Modifiers(0), 1).await.map_err(|e| anyhow!("{e}"))?;
+        page.mouse_up(to_x, to_y, MouseButton::Left, Modifiers(0), 1)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
         Ok(json!({ "ok": true, "tabId": tab_id }))
     }
 
@@ -779,20 +975,62 @@ impl BrowserEngine {
         Ok(state)
     }
 
-    pub async fn import_cookies_json(&self, user_id: &str, tab_id: &str, cookies: &[Value]) -> Result<Value> {
+    /// B2 fix: normalizes cookies for Firefox Juggler (`expires <= 0` omitted, >400d clamped,
+    /// `url` parsed to `domain`/`path`, `SameSite=None` forces `secure=true`) and verifies
+    /// how many cookies actually landed in the browser jar.
+    pub async fn import_cookies_json(
+        &self,
+        user_id: &str,
+        tab_id: &str,
+        cookies: &[Value],
+    ) -> Result<Value> {
         let page = self.get_page(tab_id).await?;
-        page.set_cookies(cookies).await.map_err(|e| anyhow!("{e}"))?;
+        let normalized = normalize_cookies_for_firefox(cookies);
+        page.set_cookies(&normalized)
+            .await
+            .map_err(|e| anyhow!("Browser.setCookies failed: {e}"))?;
+
+        let jar_after = page.cookies().await.unwrap_or_default();
+        let verified_count = normalized
+            .iter()
+            .filter(|c| {
+                let name = c.get("name").and_then(Value::as_str);
+                jar_after
+                    .iter()
+                    .any(|j| j.get("name").and_then(Value::as_str) == name)
+            })
+            .count();
+
+        if verified_count < normalized.len() {
+            self.diagnostics.warn(
+                "cookies",
+                "Some imported cookies were not visible in Browser.getCookies after setCookies",
+                json!({
+                    "requested": normalized.len(),
+                    "verifiedInJar": verified_count,
+                    "userId": user_id
+                }),
+            );
+        }
+
         if self.config.plugins.persistence {
             let mode = self.state.lock().await.active_mode;
-            let _ = self.store.upsert_session(user_id, mode, cookies, &json!({}));
+            let _ = self
+                .store
+                .upsert_session(user_id, mode, &normalized, &json!({}));
         }
         self.plugins
             .emit(
                 "session:cookies:import",
-                json!({ "userId": user_id, "count": cookies.len() }),
+                json!({ "userId": user_id, "count": normalized.len(), "verifiedInJar": verified_count }),
             )
             .await;
-        Ok(json!({ "ok": true, "imported": cookies.len() }))
+
+        Ok(json!({
+            "ok": true,
+            "imported": normalized.len(),
+            "verifiedInJar": verified_count
+        }))
     }
 
     pub async fn import_local_storage(&self, tab_id: &str, origin: &str, entries: &Value) -> Result<Value> {
@@ -801,7 +1039,12 @@ impl BrowserEngine {
             .as_object()
             .map(|obj| {
                 obj.iter()
-                    .map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -809,6 +1052,18 @@ impl BrowserEngine {
             .await
             .map_err(|e| anyhow!("{e}"))?;
         Ok(json!({ "ok": true, "origin": origin, "count": pairs.len() }))
+    }
+
+    pub async fn diagnostics_report(&self, tail: usize) -> Value {
+        let st = serde_json::to_value(self.status().await).unwrap_or_else(|_| json!({}));
+        self.diagnostics
+            .build_report(self.config.loaded_from.as_deref(), &st, tail)
+    }
+
+    pub async fn diagnostics_markdown(&self, tail: usize) -> String {
+        let st = serde_json::to_value(self.status().await).unwrap_or_else(|_| json!({}));
+        self.diagnostics
+            .build_markdown_report(self.config.loaded_from.as_deref(), &st, tail)
     }
 
     pub async fn shutdown(&self) {
@@ -820,7 +1075,100 @@ impl BrowserEngine {
         if let Some(job) = guard.job.as_ref() {
             job.terminate_all();
         }
+        guard.job = BrowserJobObject::new();
+        drop(guard);
+        self.diagnostics
+            .info("lifecycle", "Engine shut down cleanly", json!({}));
     }
+}
+
+/// Normalizes Playwright/Netscape cookie objects for Firefox's Juggler `Browser.setCookies`:
+/// - Drops `expires <= 0` (Playwright's `-1` session sentinel causes Firefox to silently drop cookies).
+/// - Clamps `expires` above 399 days (Firefox caps cookie lifetime at 400 days and drops far-future values).
+/// - Extracts `domain`, `path`, and `secure` from `url` when `domain` is omitted.
+/// - Forces `secure: true` when `sameSite` is `"None"`.
+pub fn normalize_cookies_for_firefox(cookies: &[Value]) -> Vec<Value> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let max_expiry = now + MAX_FIREFOX_COOKIE_DAYS * 86_400;
+
+    let mut out = Vec::with_capacity(cookies.len());
+    for raw in cookies {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        let Some(name) = obj.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let value = obj.get("value").and_then(Value::as_str).unwrap_or("");
+
+        let mut domain = obj
+            .get("domain")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut path = obj
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        let mut secure = obj.get("secure").and_then(Value::as_bool).unwrap_or(false);
+
+        if domain.is_none() {
+            if let Some(url_str) = obj.get("url").and_then(Value::as_str) {
+                if let Ok(parsed) = Url::parse(url_str) {
+                    if let Some(host) = parsed.host_str() {
+                        domain = Some(host.to_string());
+                    }
+                    if path.is_none() {
+                        let p = parsed.path();
+                        path = Some(if p.is_empty() { "/".to_string() } else { p.to_string() });
+                    }
+                    if parsed.scheme() == "https" {
+                        secure = true;
+                    }
+                }
+            }
+        }
+
+        let Some(domain_val) = domain else {
+            continue;
+        };
+
+        let same_site = obj.get("sameSite").and_then(Value::as_str);
+        if matches!(same_site, Some("None") | Some("none")) {
+            secure = true;
+        }
+
+        let mut clean = serde_json::Map::new();
+        clean.insert("name".to_string(), json!(name));
+        clean.insert("value".to_string(), json!(value));
+        clean.insert("domain".to_string(), json!(domain_val));
+        clean.insert(
+            "path".to_string(),
+            json!(path.unwrap_or_else(|| "/".to_string())),
+        );
+        clean.insert("secure".to_string(), json!(secure));
+        if let Some(http_only) = obj.get("httpOnly").and_then(Value::as_bool) {
+            clean.insert("httpOnly".to_string(), json!(http_only));
+        }
+        if let Some(ss) = same_site {
+            clean.insert("sameSite".to_string(), json!(ss));
+        }
+
+        if let Some(exp) = obj.get("expires").and_then(Value::as_f64) {
+            if exp.is_finite() && exp > 0.0 {
+                let clamped = (exp as u64).min(max_expiry);
+                clean.insert("expires".to_string(), json!(clamped));
+            }
+            // Note: expires <= 0 (e.g. -1) is intentionally omitted so Firefox treats it as a session cookie.
+        }
+
+        out.push(Value::Object(clean));
+    }
+    out
 }
 
 fn resolve_target_selector(ref_id: Option<&str>, selector: Option<&str>) -> Result<String> {
@@ -837,8 +1185,6 @@ fn resolve_target_selector(ref_id: Option<&str>, selector: Option<&str>) -> Resu
     Err(anyhow!("either `ref` or `selector` is required"))
 }
 
-/// Runs `camoufox_juggler::cloudflare::solve` (which holds a `!Send` RNG across `.await`)
-/// on a dedicated current-thread runtime so Axum/Tokio `Send` futures remain cleanly `Send`.
 async fn solve_cloudflare_send(page: Arc<JugglerPage>) {
     let _ = tokio::task::spawn_blocking(move || {
         if let Ok(rt) = tokio::runtime::Builder::new_current_thread()

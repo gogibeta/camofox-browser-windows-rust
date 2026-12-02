@@ -200,3 +200,46 @@ cargo test
 ## License
 
 MIT
+
+---
+
+## Auto Log Debugger (`camofox debug`)
+
+`camofox-win` automatically writes structured, secret-redacted JSONL logs to `%LOCALAPPDATA%\camofox-win\logs\camofox.jsonl` (auto-rotated at 5 MB).
+
+Whenever you hit an issue on Windows, run:
+
+```powershell
+.\camofox.exe debug
+```
+
+It prints a single paste-ready Markdown diagnostic bundle containing your binary version, resolved config path, active engine status, stale `parent.lock` detection, automatic root-cause hints, and the last 80 structured events. AI agents can also call the `camofox_diagnostics` MCP tool or `GET /diagnostics` directly.
+
+## Shared Single-Engine MCP Mode (`--proxy`)
+
+To avoid spawning multiple browser engines across OpenCode/Cline sessions, run one background server (`camofox.exe serve`) and point MCP clients at it:
+
+```json
+{
+  "mcpServers": {
+    "camofox": {
+      "command": "C:\\Users\\<you>\\.local\\bin\\camofox.exe",
+      "args": ["mcp", "--proxy", "http://127.0.0.1:9377"]
+    }
+  }
+}
+```
+
+## Changelog — v0.2.0 (Windows 11 Field Fixes)
+
+- **B1 (Headed Mode Juggler Pipe):** Vendored `camoufox-juggler` to pass `-wait-for-browser`, `-foreground` (and `-silent` only in headless mode), export inheritable `PW_PIPE_READ` / `PW_PIPE_WRITE` + `MOZ_NO_REMOTE=1`, and tolerate Windows launcher exit code 0 while waiting for pipe readiness.
+- **B2 (Cookie Import & Restore):** Added `normalize_cookies_for_firefox()` (omits `expires <= 0`, clamps expiry to 399 days, parses `url` into `domain`/`path`, forces `secure: true` for `SameSite=None`) and verifies imported cookies against `Browser.getCookies`.
+- **B3 (Real Tabs in Same Window):** Added `browser.link.open_newwindow = 3` and `JugglerBrowser::new_tab_in_window()` so additional tabs open inside the existing Firefox window by default (opt-in `newWindow: true` for separate windows).
+- **B4 (Leaked Processes & Stale `parent.lock`):** Auto-cleans stale `parent.lock` before launch and terminates the Win32 Job Object tree on any failed launch.
+- **B5 & B11 (Shared MCP Proxy & Clean EOF Exit):** Added `camofox mcp --proxy http://127.0.0.1:9377` and clean shutdown on stdin EOF.
+- **B6 (Config Discovery Order):** Searches `--config` → `%LOCALAPPDATA%\camofox-win\camofox.config.toml` → `<exe_dir>\camofox.config.toml` → `./camofox.config.toml`.
+- **B7 (Install Verification):** Added `camofox install --force` with binary size (MB) and SHA-256 verification.
+- **B8 (Shutdown, Prewarm & Auto-Recovery):** Added `camofox_shutdown`, `camofox_prewarm`, `/shutdown`, `/prewarm`, and automatic relaunch when a browser pipe dies.
+- **B10 (Snapshot Token Control):** Added `maxChars` and `lang` filter to `camofox_snapshot` and `GET /tabs/:tab_id/snapshot`.
+- **B12 (Friendly JSON Errors):** Custom `AppJson<T>` extractor returns clear 400 errors with camelCase field hints.
+- **Auto Log Debugger:** Added `src/diagnostics.rs`, `camofox debug`, `camofox_diagnostics`, and `GET /diagnostics`.

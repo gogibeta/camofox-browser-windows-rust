@@ -88,6 +88,9 @@ pub struct AppConfig {
     pub data_dir: PathBuf,
     #[serde(default)]
     pub plugins: PluginsConfig,
+    /// Tracks which config file path was actually loaded (not serialized to TOML).
+    #[serde(skip)]
+    pub loaded_from: Option<PathBuf>,
 }
 
 fn default_host() -> String {
@@ -97,7 +100,7 @@ fn default_port() -> u16 {
     9377
 }
 fn default_idle_secs() -> u64 {
-    180
+    120
 }
 fn default_new_page_timeout() -> u64 {
     15_000
@@ -140,20 +143,50 @@ impl Default for AppConfig {
             executable_path: None,
             data_dir: default_data_dir(),
             plugins: PluginsConfig::default(),
+            loaded_from: None,
         }
     }
 }
 
 impl AppConfig {
+    /// B6 fix: Config search order:
+    /// 1. Explicit `--config <path>`
+    /// 2. `%LOCALAPPDATA%/camofox-win/camofox.config.toml`
+    /// 3. `<exe_dir>/camofox.config.toml`
+    /// 4. `./camofox.config.toml` (current working directory)
+    /// 5. Built-in defaults
+    pub fn discover_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
+        if let Some(p) = explicit {
+            return Some(p.to_path_buf());
+        }
+        let local_app = default_data_dir().join("camofox.config.toml");
+        if local_app.exists() {
+            return Some(local_app);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let beside_exe = dir.join("camofox.config.toml");
+                if beside_exe.exists() {
+                    return Some(beside_exe);
+                }
+            }
+        }
+        let cwd = PathBuf::from("camofox.config.toml");
+        if cwd.exists() {
+            return Some(cwd);
+        }
+        None
+    }
+
     pub fn load(path: Option<&Path>) -> Result<Self> {
-        let mut cfg = if let Some(p) = path {
-            let raw = std::fs::read_to_string(p)
+        let discovered = Self::discover_config_path(path);
+        let mut cfg = if let Some(p) = discovered {
+            let raw = std::fs::read_to_string(&p)
                 .with_context(|| format!("failed to read config file {}", p.display()))?;
-            toml::from_str(&raw)
-                .with_context(|| format!("failed to parse TOML config {}", p.display()))?
-        } else if Path::new("camofox.config.toml").exists() {
-            let raw = std::fs::read_to_string("camofox.config.toml")?;
-            toml::from_str(&raw)?
+            let mut parsed: Self = toml::from_str(&raw)
+                .with_context(|| format!("failed to parse TOML config {}", p.display()))?;
+            parsed.loaded_from = Some(p);
+            parsed
         } else {
             Self::default()
         };

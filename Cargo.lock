@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "camofox-win"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -344,12 +344,14 @@ dependencies = [
  "chrono",
  "clap",
  "dirs",
+ "hex",
  "regex",
  "reqwest",
  "rusqlite",
  "scraper",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "toml",
@@ -414,8 +416,6 @@ dependencies = [
 [[package]]
 name = "camoufox-juggler"
 version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fff3ca6e5a6af8ac8ec9365b6b4e128523c2d23a15df8f6af77582e1b575c43"
 dependencies = [
  "base64 0.22.1",
  "camoufox",

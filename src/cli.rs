@@ -34,8 +34,12 @@ pub enum Commands {
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Start the native stdio JSON-RPC 2.0 MCP server for OpenCode / Claude Code / Codex / Cursor
-    Mcp,
+    /// Start the native stdio JSON-RPC 2.0 MCP server (or thin --proxy to a shared `camofox serve`)
+    Mcp {
+        /// Forward MCP tool calls to a single shared `camofox serve` URL (e.g. http://127.0.0.1:9377)
+        #[arg(long)]
+        proxy: Option<String>,
+    },
     /// Fetch a URL or @macro using the lightweight Rust TLS Fast Lane (~15 MB RAM)
     Fetch {
         target: String,
@@ -43,9 +47,28 @@ pub enum Commands {
         query: Option<String>,
     },
     /// Open a URL in Camoufox and print a compact accessibility snapshot with eN refs
-    Open { url: String },
-    /// Download/verify the Windows Camoufox browser binary
-    Install,
-    /// Print supported macros, plugins, and 32 AI agent tools
+    Open {
+        url: String,
+        #[arg(long, default_value_t = 12000)]
+        max_chars: usize,
+        #[arg(long)]
+        lang: Option<String>,
+    },
+    /// Download and SHA-256 verify the Windows Camoufox browser binary
+    Install {
+        /// Force reinstall by clearing cached executable first
+        #[arg(long)]
+        force: bool,
+    },
+    /// Auto log debugger: print a paste-ready diagnostic report with logs & root-cause hints
+    Debug {
+        /// Number of recent log events to include
+        #[arg(long, default_value_t = 80)]
+        tail: usize,
+        /// Output raw JSON instead of Markdown
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print loaded config path, macros, plugins, and 35 AI agent tools
     Info,
 }

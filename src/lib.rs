@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod config;
+pub mod diagnostics;
 pub mod engine;
 pub mod fast_lane;
 pub mod macros;
