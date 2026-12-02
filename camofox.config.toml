@@ -1,0 +1,37 @@
+# Camofox Windows-Only Rust Configuration
+host = "127.0.0.1"
+port = 9377
+
+# Default browser display mode: "headless" (silent background) or "headed" (visible Win32 window).
+# Can be overridden at startup (--headed / --headless / CAMOFOX_INTERACTIVE=on)
+# or switched live per session by your AI agent via `camofox_set_mode`.
+default_mode = "headless"
+
+# Lazy browser launch + automatic idle shutdown (drops RAM back to ~6-12 MB when idle)
+idle_shutdown_secs = 180
+new_page_timeout_ms = 15000
+
+# Native Win32 process-tree RSS memory cap (MB). Auto-restarts Camoufox if exceeded.
+browser_rss_restart_threshold_mb = 450
+
+# Two-tier Fast TLS Lane: fetch static/JSON/macro pages in ~15 MB RAM without launching Firefox,
+# escalating automatically to Camoufox when JavaScript or Cloudflare is detected.
+enable_fast_lane = true
+
+# Block heavy media/video/trackers in headless agent mode (automatically disabled in headed mode)
+headless_block_media = true
+headless_block_images = false
+
+# Stealth settings
+geoip_auto = true
+humanize_input = true
+max_content_processes = 2
+
+[plugins]
+persistence = true
+youtube = true
+# Optional external JSON-RPC / subprocess plugins subscribing to any of the 29 lifecycle hooks:
+# [[plugins.external]]
+# name = "my-custom-plugin"
+# command = "C:\\tools\\my-plugin.exe"
+# events = ["tab:navigated", "tab:snapshot"]
